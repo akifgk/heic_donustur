@@ -1,0 +1,2 @@
+# cmd, LF satır sonlu bat dosyasında goto etiketini kaçırabilir
+*.bat text eol=crlf

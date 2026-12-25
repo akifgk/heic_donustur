@@ -12,6 +12,7 @@ import ctypes
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -41,6 +42,8 @@ if sys.platform == "win32":
 BASLIK = "HEIC Dönüştürücü"
 AYAR_DOSYASI = Path(os.environ.get("APPDATA") or Path.home()) / "HEIC-Donustur" / "ayarlar.json"
 MODLAR = ("yanina", "yeni", "secili")
+GECERSIZ_AD = re.compile(r'[<>:"|?*\x00-\x1f]')  # Windows klasör adında olamaz
+SABIT_DISK = 3  # GetDriveTypeW: DRIVE_FIXED
 
 RENK = dict(
     zemin="#ffffff", yuzey="#f3f3f3", cizgi="#d4d4d4", metin="#1b1b1b", soluk="#616161",
@@ -57,6 +60,8 @@ def ayar_oku() -> dict:
     try:
         kayit = json.loads(AYAR_DOSYASI.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return a
+    if not isinstance(kayit, dict):
         return a
     if kayit.get("fmt") in ("jpeg", "png"):
         a["fmt"] = kayit["fmt"]
@@ -87,20 +92,33 @@ def boyut_yaz(b: float) -> str:
     return ""
 
 
+def eklenen_kok(kaynak: Path, kokler: set[Path]) -> Path:
+    """Dosyanın eklendiği klasör; iç içe klasörler eklendiyse en dıştaki."""
+    return min((k for k in kokler if kaynak.is_relative_to(k)),
+               key=lambda k: len(k.parts), default=kaynak.parent)
+
+
 def hedef_bul(kaynak: Path, kok: Path | None, cikti: Path | None, uzanti: str,
-              yeni_ad: str | None) -> Path:
-    """Çıktı yolu. cikti None ve yeni_ad yoksa orijinalin yanı; yeni_ad varsa kaynak kökünün
-    içindeki yeni klasör (kök bulunamazsa dosyanın kendi klasöründe). Alt klasör yapısı korunur."""
-    ad = kaynak.with_suffix(uzanti).name
+              yeni_ad: str | None, kokler: set[Path]) -> Path:
+    """Çıktı yolu; alt klasör yapısı korunur.
+    yeni_ad: dosyanın eklendiği klasörün içindeki yeni klasör. Ortak ata (kok) kullanılmaz:
+    C:\\A ile C:\\B eklenince çıktı C:\\ köküne giderdi.
+    cikti: seçilen klasör, ortak ataya göre. Farklı sürücülerde ortak ata yoktur; orada
+    eklenen klasörün adı alt klasör olur ki aynı adlı fotoğraflar karışmasın."""
     if yeni_ad:
-        if kok is None:
-            return kaynak.parent / yeni_ad / ad
-        cikti = kok / yeni_ad
+        eklenen = eklenen_kok(kaynak, kokler)
+        return cekirdek.hedef_yol(kaynak, eklenen, eklenen / yeni_ad, uzanti)
     if cikti is None:
         return kaynak.with_suffix(uzanti)
     if kok is not None and kaynak.is_relative_to(kok):
         return cekirdek.hedef_yol(kaynak, kok, cikti, uzanti)
-    return cikti / ad
+    eklenen = eklenen_kok(kaynak, kokler)
+    alt = eklenen.name or eklenen.drive.strip(":\\/").replace("\\", "_")  # D:\\ -> D
+    return cekirdek.hedef_yol(kaynak, eklenen, cikti / alt, uzanti)
+
+
+def yeni_ad_gecerli(ad: str) -> bool:
+    return not GECERSIZ_AD.search(ad) and ".." not in Path(ad).parts
 
 
 def geri_donusume_tasi(yol: Path) -> None:
@@ -110,6 +128,11 @@ def geri_donusume_tasi(yol: Path) -> None:
         return
     from ctypes import wintypes
 
+    # Ağ sürücüsü ve USB bellekte kutu yoktur; Windows orada sormadan KALICI siler.
+    yol = yol.resolve()
+    if ctypes.windll.kernel32.GetDriveTypeW(yol.anchor) != SABIT_DISK:
+        raise OSError("bu sürücüde Geri Dönüşüm Kutusu yok")
+
     class SHFILEOPSTRUCTW(ctypes.Structure):
         _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT),
                     ("pFrom", wintypes.LPCWSTR), ("pTo", wintypes.LPCWSTR),
@@ -118,7 +141,7 @@ def geri_donusume_tasi(yol: Path) -> None:
 
     fo_delete, fof_silent, fof_noconfirmation, fof_allowundo, fof_noerrorui = 3, 0x4, 0x10, 0x40, 0x400
     # pFrom çift NUL ile biter: biri burada, biri ctypes'ın eklediği
-    islem = SHFILEOPSTRUCTW(None, fo_delete, str(yol.resolve()) + "\0", None,
+    islem = SHFILEOPSTRUCTW(None, fo_delete, str(yol) + "\0", None,
                             fof_allowundo | fof_noconfirmation | fof_silent | fof_noerrorui,
                             False, None, None)
     sonuc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(islem))
@@ -542,8 +565,8 @@ class Uygulama(_Pencere):
         if not sec:
             return
         self.kaynaklar = [d for d in self.kaynaklar if str(d) not in sec]
-        if not self.kaynaklar:
-            self.kokler = set()
+        # dosyası kalmayan klasör ortak atayı gereksiz genişletmesin
+        self.kokler = {k for k in self.kokler if any(d.is_relative_to(k) for d in self.kaynaklar)}
         self._liste_yenile()
 
     def _secili_yol(self) -> Path | None:
@@ -674,12 +697,18 @@ class Uygulama(_Pencere):
         if mod == "yeni":
             yeni_ad = self.yeni_klasor_adi.get().strip().strip("\\/") or "Donusturulmus"
             self.yeni_klasor_adi.set(yeni_ad)
+            if not yeni_ad_gecerli(yeni_ad):
+                self._durum_yaz('Yeni klasör adında < > : " | ? * ya da .. olamaz.', "Hata.TLabel")
+                return
         elif mod == "secili":
             metin = self.cikti.get().strip()
             if not metin:
                 self._durum_yaz("Çıktı klasörünü seç ya da başka bir kayıt yeri işaretle.", "Hata.TLabel")
                 return
             cikti = Path(metin)
+            if not cikti.is_absolute():
+                self._durum_yaz("Çıktı klasörünü tam yoluyla yaz, örneğin D:\\Fotograflar.", "Hata.TLabel")
+                return
         if self.sil.get() and not dene:
             if not messagebox.askyesno(
                     BASLIK, f"{len(self.kaynaklar)} HEIC dosyası çevrildikten sonra Geri Dönüşüm "
@@ -690,12 +719,15 @@ class Uygulama(_Pencere):
         if mod == "yanina":
             self.son_cikti = kok or self.kaynaklar[0].parent
         elif mod == "yeni":
-            self.son_cikti = (kok / yeni_ad) if kok else self.kaynaklar[0].parent / yeni_ad
+            eklenenler = {eklenen_kok(d, self.kokler) for d in self.kaynaklar}
+            # birden çok klasöre yazıldıysa hepsini gösteren ortak klasör açılır
+            self.son_cikti = (kok if kok and len(eklenenler) > 1
+                              else eklenen_kok(self.kaynaklar[0], self.kokler) / yeni_ad)
         else:
             self.son_cikti = cikti
 
         a = dict(fmt=self.fmt.get(), kalite=int(self.kalite.get()), cikti=cikti, yeni_ad=yeni_ad,
-                 sil=self.sil.get(), zorla=self.zorla.get(), dene=dene)
+                 kokler=set(self.kokler), sil=self.sil.get(), zorla=self.zorla.get(), dene=dene)
         self.calisiyor = True
         self.iptal.clear()
         for iid in self.agac.get_children():
@@ -717,42 +749,47 @@ class Uygulama(_Pencere):
         self._durum_yaz("Durduruluyor; elindeki dosyayı bitirince duracak…")
 
     def _isci(self, dosyalar: list[Path], kok: Path | None, a: dict) -> None:
+        """Arka iş parçacığı. Ne olursa olsun "bitti" gönderir; yoksa pencere kilitli kalır."""
         uzanti = ".jpg" if a["fmt"] == "jpeg" else ".png"
-        ok = atlandi = hata = 0
+        sayac = {"ok": 0, "atlandi": 0, "hata": 0}
         durduruldu = False
-        for i, kaynak in enumerate(dosyalar, 1):
-            if self.iptal.is_set():
-                durduruldu = True
-                break
-            iid = str(kaynak)
-            self.kuyruk.put(("ilerleme", i - 1, len(dosyalar), kaynak.name))
-            hedef = hedef_bul(kaynak, kok, a["cikti"], uzanti, a["yeni_ad"])
-            goster = (str(hedef.relative_to(kok)) if kok and hedef.is_relative_to(kok) else str(hedef))
-            if not kaynak.exists():
-                hata += 1
-                self.kuyruk.put(("durum", iid, "Kaynak dosya bulunamadı", "hata", None))
-            elif hedef.exists() and not a["zorla"]:
-                atlandi += 1
-                self.kuyruk.put(("durum", iid, f"Atlandı, zaten var: {hedef.name}", "soluk", None))
-            elif a["dene"]:
-                self.kuyruk.put(("durum", iid, f"→ {goster}", (), None))
-            else:
+        try:
+            hedefler = cekirdek.hedefleri_ayir(
+                [hedef_bul(d, kok, a["cikti"], uzanti, a["yeni_ad"], a["kokler"]) for d in dosyalar])
+            for i, (kaynak, hedef) in enumerate(zip(dosyalar, hedefler)):
+                if self.iptal.is_set():
+                    durduruldu = True
+                    break
+                self.kuyruk.put(("ilerleme", i, len(dosyalar), kaynak.name))
                 try:
-                    cekirdek.cevir(kaynak, hedef, a["fmt"], a["kalite"])
+                    sonuc, metin, etiket, yazilan = self._dosya_isle(kaynak, hedef, kok, a)
                 except Exception as e:  # noqa: BLE001
-                    hata += 1
-                    self.kuyruk.put(("durum", iid, f"Hata: {e}", "hata", None))
-                    continue
-                ok += 1
-                metin = f"Çevrildi: {hedef.name}"
-                if a["sil"]:
-                    try:
-                        geri_donusume_tasi(kaynak)
-                        metin += ", HEIC Geri Dönüşüm'de"
-                    except OSError as e:
-                        metin += f", HEIC taşınamadı ({e})"
-                self.kuyruk.put(("durum", iid, metin, "ok", hedef))
-        self.kuyruk.put(("bitti", ok, atlandi, hata, a["dene"], durduruldu))
+                    sonuc, metin, etiket, yazilan = "hata", f"Hata: {e}", "hata", None
+                sayac[sonuc] += 1
+                self.kuyruk.put(("durum", str(kaynak), metin, etiket, yazilan))
+        finally:
+            self.kuyruk.put(("bitti", sayac["ok"], sayac["atlandi"], sayac["hata"], a["dene"], durduruldu))
+
+    @staticmethod
+    def _dosya_isle(kaynak: Path, hedef: Path, kok: Path | None, a: dict) -> tuple:
+        """Tek dosyayı işler; (sonuç, durum metni, satır etiketi, yazılan dosya) döndürür."""
+        # Çıktı kontrolü önce: orijinali kutuya taşınmış satır ikinci turda hata sayılmasın.
+        if hedef.exists() and not a["zorla"]:
+            return "atlandi", f"Atlandı, zaten var: {hedef.name}", "soluk", None
+        if not kaynak.exists():
+            return "hata", "Kaynak dosya bulunamadı", "hata", None
+        if a["dene"]:
+            goster = hedef.relative_to(kok) if kok and hedef.is_relative_to(kok) else hedef
+            return "ok", f"→ {goster}", (), None
+        cekirdek.cevir(kaynak, hedef, a["fmt"], a["kalite"])
+        metin = f"Çevrildi: {hedef.name}"
+        if a["sil"]:
+            try:
+                geri_donusume_tasi(kaynak)
+                metin += ", HEIC Geri Dönüşüm'de"
+            except OSError as e:
+                metin += f", HEIC yerinde kaldı ({e})"
+        return "ok", metin, "ok", hedef
 
     def _kuyrugu_bosalt(self) -> None:
         try:
@@ -792,10 +829,14 @@ class Uygulama(_Pencere):
         self.iptal_dugme.grid_remove()
         self.baslat_dugme.grid()
         self._dugmeleri_ayarla()
+        if durduruldu:
+            for iid in self.agac.get_children():
+                if self.agac.set(iid, "durum") == "Bekliyor":
+                    self.agac.set(iid, "durum", "")
         if dene:
-            metin = f"Deneme bitti: {len(self.kaynaklar) - atlandi - hata} dosya çevrilecek, {atlandi} atlanacak."
+            metin = f"Deneme bitti: {ok} dosya çevrilecek, {atlandi} atlanacak."
             if hata:
-                metin += f" {hata} dosya bulunamadı."
+                metin += f" {hata} dosyada sorun var."
         else:
             metin = f"{ok} çevrildi, {atlandi} atlandı, {hata} hata."
             if ok and self.son_cikti and self.son_cikti.exists():
@@ -813,6 +854,9 @@ class Uygulama(_Pencere):
         ayar_yaz(self._ayarlar())
         if self.calisiyor:
             if not messagebox.askyesno(BASLIK, "Dönüştürme sürüyor. Durdurup kapatılsın mı?", parent=self):
+                return
+            if not self.calisiyor:  # soru ekrandayken dönüştürme bitmiş olabilir
+                self.destroy()
                 return
             self.kapanacak = True
             self._durdur()

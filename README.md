@@ -31,15 +31,16 @@ tek dosyalık bir Windows programıdır.
 - **Toplu dönüştürme:** dosya ya da klasör ekle, alt klasörler taranır.
 - **JPEG veya PNG:** JPEG'de kalite 50–100 arası seçilir (varsayılan 92); PNG kayıpsızdır ama her
   fotoğraf 15–25 MB olur.
-- **Bilgiler korunur:** EXIF (çekim tarihi, konum, telefon modeli), fotoğrafın yönü, dosyanın
+- **Bilgiler korunur:** EXIF (çekim tarihi, konum, telefon modeli), renk profili, fotoğrafın yönü, dosyanın
   değiştirilme zamanı. Yön piksellere işlenir, yani fotoğraf her programda doğru dik görünür.
 - **Önizleme:** listeden bir satır seçince yönü düzeltilmiş resim, piksel boyutu, çekim tarihi ve
   telefon modeli görünür.
 - **Güvenli:** "Yazmadan dene" hiçbir dosya yazmadan nereye ne yazılacağını gösterir. Aynı adlı
   çıktı varsa varsayılan olarak üstüne yazılmaz ("Aynı adlı çıktı varsa üstüne yaz" ile açılır).
+  Aynı ada düşen iki fotoğraf birbirini ezmez, ikincisi `IMG_1 (2).jpg` olur.
 - **Kayıt yeri:** orijinalin yanına ya da kaynak klasörde yeni bir klasöre; alt klasör yapısı korunur.
 - **Orijinali temizleme (isteğe bağlı):** "Çevrilen HEIC dosyalarını Geri Dönüşüm Kutusu'na taşı"
-  seçeneği orijinali kalıcı silmez. Bu seçenek bilerek hatırlanmaz, her seferinde sen işaretlersin.
+  seçeneği orijinali kalıcı silmez; kutusu olmayan USB bellek ve ağ sürücüsünde HEIC yerinde bırakılır. Bu seçenek bilerek hatırlanmaz, her seferinde sen işaretlersin.
 
 Ayarların (biçim, kalite, kayıt yeri) `%APPDATA%\HEIC-Donustur\ayarlar.json` içinde hatırlanır.
 
